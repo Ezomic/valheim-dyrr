@@ -3,6 +3,19 @@
 Notable changes to Dyrr. Format follows [Keep a Changelog](https://keepachangelog.com),
 and the mod uses [semantic versioning](https://semver.org).
 
+## Unreleased
+
+### Fixed
+
+- **Inventory reports are taken only from an admitted player, about their own character.** A
+  report used to be accepted from any connection before the password check, named whatever
+  player id it carried, and rewrote `dyrr-inventories.txt` on every packet. The server now
+  ignores a connection that has not been admitted, names the reporter from that connection's
+  own character, strips line breaks and `|` from the tally so it cannot write lines for anybody
+  else, drops a tally over 16384 characters, keeps at most four characters per connection, and
+  writes the file at most every ten seconds. The client's first report waits five seconds after
+  spawning so the server knows the character by then.
+
 ## [1.4.2] - 2026-09-21
 
 ### Fixed
