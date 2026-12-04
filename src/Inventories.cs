@@ -73,7 +73,16 @@ namespace Dyrr
         /// </summary>
         private static readonly HashSet<ZRpc> Greeted = new HashSet<ZRpc>();
 
+        /// <summary>The character ids each connection has reported for, capped.</summary>
+        private static readonly Dictionary<ZRpc, HashSet<long>> Reported = new Dictionary<ZRpc, HashSet<long>>();
+
+        private const int MaxSnapshot = 16384;
+        private const int MaxIdsPerConnection = 4;
+        private const float FlushSeconds = 10f;
+
         private static bool _loaded;
+        private static bool _dirty;
+        private static float _nextFlush;
 
         /// <summary>
         /// A snapshot arriving from one client.
@@ -88,12 +97,16 @@ namespace Dyrr
             var net = ZNet.instance;
             if (net == null || !net.IsServer()) return;
 
-            long id;
-            string name, snapshot;
+            var peer = PeerOf(rpc);
+            if (peer == null || !peer.IsReady()) return;
+
+            string snapshot;
             try
             {
-                id = pkg.ReadLong();
-                name = pkg.ReadString();
+                // The id and name the client wrote are read past, not trusted: who reported is
+                // the connection's own character.
+                pkg.ReadLong();
+                pkg.ReadString();
                 snapshot = pkg.ReadString();
             }
             catch (Exception e)
@@ -102,7 +115,15 @@ namespace Dyrr
                 return;
             }
 
-            if (id == 0L) return;
+            if (snapshot.Length > MaxSnapshot) return;
+            snapshot = Clean(snapshot);
+
+            var character = CharacterOf(peer);
+            var id = character != null ? character.GetLong(ZDOVars.s_playerID, 0L) : 0L;
+            if (id == 0L || !Within(rpc, id)) return;
+
+            var name = character.GetString(ZDOVars.s_playerName, "");
+            if (string.IsNullOrEmpty(name)) name = peer.m_playerName;
 
             Load();
 
@@ -120,13 +141,47 @@ namespace Dyrr
             }
 
             Known[id] = snapshot;
-            Save();
+            _dirty = true;
         }
 
         /// <summary>The connection is gone; its next one is a fresh session.</summary>
         internal static void Forget(ZRpc rpc)
         {
             Greeted.Remove(rpc);
+            Reported.Remove(rpc);
+        }
+
+        private static ZNetPeer PeerOf(ZRpc rpc)
+        {
+            foreach (var peer in ZNet.instance.GetPeers())
+                if (peer.m_rpc == rpc) return peer;
+
+            return null;
+        }
+
+        private static ZDO CharacterOf(ZNetPeer peer)
+        {
+            if (peer.m_characterID.IsNone() || ZDOMan.instance == null) return null;
+            return ZDOMan.instance.GetZDO(peer.m_characterID);
+        }
+
+        /// <summary>
+        /// A connection plays one character at a time, so a handful of ids is already
+        /// generous; past that it is a client cycling ids to fill the record.
+        /// </summary>
+        private static bool Within(ZRpc rpc, long id)
+        {
+            HashSet<long> ids;
+            if (!Reported.TryGetValue(rpc, out ids)) Reported[rpc] = ids = new HashSet<long>();
+
+            return ids.Contains(id) || (ids.Count < MaxIdsPerConnection && ids.Add(id));
+        }
+
+        // The record is one entry per line with '|' between fields, so either would let a
+        // snapshot write lines for other characters.
+        private static string Clean(string snapshot)
+        {
+            return snapshot.Replace("\r", "").Replace("\n", "").Replace("|", "");
         }
 
         /// <summary>
@@ -251,6 +306,15 @@ namespace Dyrr
             }
         }
 
+        private static void Flush()
+        {
+            if (!_dirty || Time.realtimeSinceStartup < _nextFlush) return;
+
+            _nextFlush = Time.realtimeSinceStartup + FlushSeconds;
+            _dirty = false;
+            Save();
+        }
+
         private static void Save()
         {
             try
@@ -269,6 +333,8 @@ namespace Dyrr
 
         // ------------------------------------------------------------------ client side
 
+        private const float FirstReportSeconds = 5f;
+
         private static float _next;
 
         /// <summary>
@@ -280,10 +346,22 @@ namespace Dyrr
             if (!DyrrConfig.WatchInventories.Value) return;
 
             var net = ZNet.instance;
-            if (net == null || net.IsServer()) return;
+            if (net == null) return;
 
+            if (net.IsServer())
+            {
+                Flush();
+                return;
+            }
+
+            // The first report waits a moment after spawning, because the server names the
+            // reporter from the character, and a report that beats the character there is dropped.
             var player = Player.m_localPlayer;
-            if (player == null) return;
+            if (player == null)
+            {
+                _next = Time.realtimeSinceStartup + FirstReportSeconds;
+                return;
+            }
 
             if (Time.realtimeSinceStartup < _next) return;
             _next = Time.realtimeSinceStartup
